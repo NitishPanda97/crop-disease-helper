@@ -106,8 +106,10 @@ STOP = set(
 SYNONYMS = {  # words that mean the same thing for our purpose
     "dot": "spot", "mark": "spot", "blotch": "spot", "speck": "spot", "worm": "caterpillar",
     "rotten": "rot", "burnt": "burn", "withered": "wilt", "droop": "wilt",
+    # Add these new synonyms to catch translations:
+    "concentric": "target", "ring": "target", "circle": "target", 
+    "circular": "spot", "target-like": "target"
 }
-
 
 def tokenize(text):
     """Lowercase, drop filler words, trim endings (spots -> spot, flies -> fly, wilting -> wilt)."""
