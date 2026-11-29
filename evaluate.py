@@ -13,7 +13,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from app import search_diseases
+from app import AMBIGUITY, CONFIDENT, search_diseases
 
 # (crop, description in everyday words, correct disease)
 TESTS = [
@@ -46,8 +46,49 @@ TESTS = [
     ("potato", "brown marks on leaves and rotten potatoes", "Late blight"),
     ("potato", "potatoes have black dirt-like patches stuck on the skin", "Black scurf"),
     ("potato", "rough skin on potatoes", "Common scab"),
+    # --- new crops and diseases (v2) ---
+    ("rice", "leaves turning orange from the tip and plants are short with small panicles and green hoppers around", "Tungro"),
+    ("rice", "some grains became big green velvety balls in the panicle", "False smut"),
+    ("rice", "the middle shoot dried and comes out when pulled and the ear heads are white and empty", "Yellow stem borer"),
+    ("rice", "round patches of the field dried like burnt and many small brown insects near the water", "Brown planthopper"),
+    ("rice", "rusty brown streaks on middle leaves of young plants and growth is patchy in the field", "Zinc deficiency (Khaira)"),
+    ("tomato", "caterpillar holes in the fruit and the fruit rots and falls", "Fruit borer"),
+    ("tomato", "bottom of the green fruit has a black leathery sunken spot but the leaves are fine", "Blossom end rot"),
+    ("wheat", "orange yellow powder stripes along the leaf that stain my fingers", "Yellow rust"),
+    ("wheat", "scattered round orange brown dots on the leaf that rub off as rust powder", "Brown rust (leaf rust)"),
+    ("wheat", "ears came out black like soot with no grains", "Loose smut"),
+    ("maize", "long tan cigar shaped patches on the lower leaves that burn the leaf", "Northern leaf blight"),
+    ("maize", "leaves have many holes and there is sawdust like dirt in the centre of the plant", "Fall armyworm"),
+    ("maize", "brick red powdery bumps on both sides of the leaf", "Common rust"),
+    ("brinjal", "tender shoots drooped and dried and the fruits have holes with dirt", "Shoot and fruit borer"),
+    ("brinjal", "plant wilted suddenly while still green and the stem water looks milky", "Bacterial wilt"),
+    ("brinjal", "leaves tiny and narrow and the plant is bushy and there are no brinjals", "Little leaf"),
+    ("chilli", "ripe chillies have sunken dark spots with black dots in rings and they shrivel", "Anthracnose (fruit rot)"),
+    ("chilli", "leaves curled and crinkled and small and tiny insects under the leaf and flowers falling", "Leaf curl complex"),
+    ("chilli", "small seedlings in the nursery fell over and rotted at the soil level", "Damping off"),
+    ("okra", "leaf veins turned yellow like a net while the leaf is green and whiteflies are many", "Yellow vein mosaic"),
+    ("okra", "white flour like powder on top of the leaves", "Powdery mildew"),
+    ("groundnut", "round dark spots with yellow ring on leaves and the leaves are falling early", "Tikka leaf spot"),
+    ("groundnut", "young plants collapsed suddenly and the base is covered in black soot like mould", "Collar rot"),
+    ("cotton", "leaves curled upward with thick veins and small outgrowths below and many whiteflies", "Leaf curl virus"),
+    ("cotton", "twisted flowers that never open and pink worms inside the bolls", "Pink bollworm"),
+    ("sugarcane", "top leaves drying and the inside of the cane is red with white bands and smells sour", "Red rot"),
+    ("sugarcane", "black whip like shoot with black powder coming from the top of the cane", "Smut"),
+    ("banana", "old leaves yellow and hanging around the stem and the inside of the stem is brown", "Panama wilt"),
+    ("banana", "brown spots with grey centre on leaves and the leaves are drying from the edges", "Sigatoka leaf spot"),
+    ("mango", "white powder on flower stalks and the tiny fruits are dropping", "Powdery mildew"),
+    ("mango", "black sunken spots on fruits after rains and black spots on flower stalks", "Anthracnose"),
+    ("onion", "purple brown patches on leaves with yellow edges and the flower stalks broke", "Purple blotch"),
+    ("onion", "plants pull out easily with rotten roots and white rot at the bulb bottom", "Basal rot"),
 ]
 
+VAGUE = [
+    ("tomato", "plant looks unhealthy", "__ask__"),
+    ("rice", "field is not growing properly", "__ask__"),
+    ("potato", "leaves are yellow", "__ask__"),
+    ("maize", "plant seems weak", "__ask__"),
+    ("wheat", "crop is turning yellow", "__ask__"),
+]
 
 def run(use_crop):
     top1 = top3 = 0
@@ -65,6 +106,24 @@ def run(use_crop):
     return 100 * top1 / n, 100 * top3 / n, misses
 
 
+def behaviour():
+    """What would the AGENT do? Answer correctly, ask a follow-up question, or answer confidently but wrongly?"""
+    right = asked = wrong = 0
+    for crop, text, truth in TESTS:
+        res = search_diseases(text, crop, top_k=3)
+        best = res[0][0]
+        unsure = best < CONFIDENT or (len(res) > 1 and res[1][0] > AMBIGUITY * best)
+        correct = (res[0][1]["crop"].lower(), res[0][1]["disease"]) == (crop, truth)
+        if unsure:
+            asked += 1
+        elif correct:
+            right += 1
+        else:
+            wrong += 1
+    n = len(TESTS)
+    return 100 * right / n, 100 * asked / n, 100 * wrong / n
+
+
 if __name__ == "__main__":
     t1_crop, t3_crop, misses = run(True)
     t1_none, t3_none, _ = run(False)
@@ -72,6 +131,8 @@ if __name__ == "__main__":
     print(f"Test cases: {len(TESTS)}")
     print(f"WITH crop given    -> top-1: {t1_crop:.0f}%   top-3: {t3_crop:.0f}%")
     print(f"WITHOUT crop given -> top-1: {t1_none:.0f}%   top-3: {t3_none:.0f}%")
+    right, asked, wrong = behaviour()
+    print(f"\nAGENT BEHAVIOUR (crop given): answered correctly {right:.0f}% | asked a follow-up {asked:.0f}% | confidently wrong {wrong:.0f}%")
     print("\nWrong top-1 answers (with crop given). Study these, they are your error analysis:")
     for crop, truth, got, text in misses:
         print(f"  [{crop}] expected '{truth}' but got '{got}'\n      description: {text}")
