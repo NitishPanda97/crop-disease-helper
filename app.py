@@ -1,47 +1,45 @@
 """
-Crop Disease Helper v2 - multilingual AI agent (English / Hindi / Odia).
-
-Pipeline (explain this to the judges):
-  0. TRANSLATE - Hindi/Odia text is translated to English by Gemini (free API)
-  1. DETECT    - which crop? (English, Hindi, Odia and local names all work)
-  2. SEARCH    - tool: rank diseases in our own dataset using TF-IDF similarity
-  3. DECIDE    - not sure? ask a follow-up question. Sure? give the answer.
-  4. ANSWER    - Gemini writes the advice in the farmer's language using ONLY the matched
-                 records. No API key or internet? A template answers in English instead.
-
-Run:  python app.py
+Crop Disease Helper v4 - Multimodal AI Agent (Text + Voice Input + Image + Voice Output).
 """
 import os
 import re
 import time
-from google.genai import types  # Add this to your imports at the top
+import tempfile
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
-    pass  # python-dotenv not installed; env vars must be set manually
+    pass
 
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-
+# ==========================================
+# 1. CONFIGURATION & DATA LOADING
+# ==========================================
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = pd.read_csv(os.path.join(HERE, "disease_data.csv")).fillna("")
+DATA_PATH = os.path.join(HERE, "disease_data.csv")
+
+try:
+    DATA = pd.read_csv(DATA_PATH).fillna("")
+except Exception as e:
+    raise RuntimeError(f"Could not load disease_data.csv: {e}")
+
 CROPS = sorted(DATA["crop"].str.lower().unique())
 
-# ---------- Settings you can tune (evaluate.py helps you pick values) ----------
-MIN_SCORE = 0.06      # best match below this -> "I can't match this"
-CONFIDENT = 0.25      # best match below this -> not sure enough yet, ask a follow-up question
-AMBIGUITY = 0.75      # if 2nd-best score > 75% of best -> two diseases look alike, ask a follow-up
-MAX_FOLLOWUPS = 2     # never ask more than this many follow-ups
+MIN_SCORE = 0.06
+CONFIDENT = 0.25
+AMBIGUITY = 0.75
+MAX_FOLLOWUPS = 2
+
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 LANGS = {"English": "en", "हिन्दी (Hindi)": "hi", "ଓଡ଼ିଆ (Odia)": "or"}
 LANG_NAME = {"en": "English", "hi": "Hindi", "or": "Odia"}
 
-# Every name a farmer might use for a crop. When you add a new crop to the CSV, add it here too.
 ALIASES = {
-    "rice": ["rice", "paddy", "dhan", "chawal", "धान", "चावल", "ଧାନ", "ଚାଉଳ"],
+    "rice": ["rice", "paddy", "dhan", "chawal", "grain", "grains", "cereal", "धान", "चावल", "ଧାନ", "ଚାଉଳ"],
     "wheat": ["wheat", "gehu", "gehun", "गेहूं", "गेहूँ", "ଗହମ"],
     "maize": ["maize", "corn", "makka", "मक्का", "ମକା"],
     "tomato": ["tomato", "tomatoes", "tamatar", "टमाटर", "ଟମାଟୋ", "ଟମାଟର"],
@@ -56,7 +54,8 @@ ALIASES = {
     "mango": ["mango", "mangoes", "aam", "आम", "ଆମ୍ବ"],
     "onion": ["onion", "onions", "pyaz", "प्याज", "प्याज़", "ପିଆଜ"],
 }
-CROP_LOCAL = {  # (Hindi, Odia) names shown to the farmer
+
+CROP_LOCAL = {
     "rice": ("धान", "ଧାନ"), "wheat": ("गेहूँ", "ଗହମ"), "maize": ("मक्का", "ମକା"),
     "tomato": ("टमाटर", "ଟମାଟୋ"), "potato": ("आलू", "ଆଳୁ"), "brinjal": ("बैंगन", "ବାଇଗଣ"),
     "chilli": ("मिर्च", "ଲଙ୍କା"), "okra": ("भिंडी", "ଭେଣ୍ଡି"), "groundnut": ("मूंगफली", "ଚିନାବାଦାମ"),
@@ -64,21 +63,20 @@ CROP_LOCAL = {  # (Hindi, Odia) names shown to the farmer
     "mango": ("आम", "ଆମ୍ବ"), "onion": ("प्याज़", "ପିଆଜ"),
 }
 
-# Fixed messages. Have a native speaker check the Hindi and Odia wording before the exhibition.
 UI = {
     "en": {
         "ask_crop": "Which crop is affected? I currently know about: {crops}.",
-        "no_match": "I could not match that to a disease I know. Could you describe which part of the plant is affected (leaf, stem, fruit, tuber), the colour and shape of the marks, and the recent weather?",
-        "needs_internet": "",
+        "no_match": "I could not match that to a disease I know. Could you describe which part of the plant is affected, the colour, shape, and recent weather?",
+        "needs_internet": "To read Hindi/Odia, I need a Gemini API key. Please describe symptoms in English for now.",
         "followup_intro": "I am not fully sure yet. It could be **{a}** or **{b}**. To tell them apart:",
-        "followup_outro": "Please reply in a sentence describing what you see.",
+        "followup_outro": "Please reply describing what you see.",
         "safety": "Please confirm with your local agriculture extension officer before spraying anything.",
-        "offline_note": "",
+        "offline_note": "(Gemini API key not configured — advice shown in English.)",
         "how": "How I decided",
     },
     "hi": {
         "ask_crop": "कौन सी फ़सल प्रभावित है? मैं अभी इन फ़सलों के बारे में जानता हूँ: {crops}।",
-        "no_match": "मैं इसे किसी जानी-पहचानी बीमारी से नहीं मिला पाया। कृपया बताइए कि पौधे का कौन सा हिस्सा प्रभावित है (पत्ती, तना, फल, कंद), निशानों का रंग और आकार कैसा है, और हाल का मौसम कैसा रहा है?",
+        "no_match": "मैं इसे किसी जानी-पहचानी बीमारी से नहीं मिला पाया। कृपया बताइए कि पौधे का कौन सा हिस्सा प्रभावित है, निशानों का रंग और आकार कैसा है, और हाल का मौसम कैसा रहा है?",
         "needs_internet": "हिन्दी समझने के लिए इंटरनेट और API कुंजी चाहिए। अभी कृपया अंग्रेज़ी में लिखें।",
         "followup_intro": "मुझे अभी पूरा यक़ीन नहीं है। यह **{a}** या **{b}** हो सकता है। इनमें फ़र्क़ करने के लिए:",
         "followup_outro": "कृपया एक वाक्य में बताइए कि आपको क्या दिख रहा है।",
@@ -88,7 +86,7 @@ UI = {
     },
     "or": {
         "ask_crop": "କେଉଁ ଫସଲ ପ୍ରଭାବିତ ହୋଇଛି? ମୁଁ ବର୍ତ୍ତମାନ ଏହି ଫସଲଗୁଡ଼ିକ ବିଷୟରେ ଜାଣେ: {crops}।",
-        "no_match": "ମୁଁ ଏହାକୁ ମୋର ଜଣାଥିବା କୌଣସି ରୋଗ ସହ ମିଶାଇ ପାରିଲି ନାହିଁ। ଦୟାକରି କହନ୍ତୁ ଗଛର କେଉଁ ଅଂଶ ପ୍ରଭାବିତ (ପତ୍ର, କାଣ୍ଡ, ଫଳ, କନ୍ଦ), ଦାଗର ରଙ୍ଗ ଓ ଆକାର କିପରି, ଏବଂ ସମ୍ପ୍ରତି ପାଗ କିପରି ଥିଲା?",
+        "no_match": "ମୁଁ ଏହାକୁ ମୋର ଜଣାଥିବା କୌଣସି ରୋଗ ସହ ମିଶାଇ ପାରିଲି ନାହିଁ। ଦୟାକରି କହନ୍ତୁ ଗଛର କେଉଁ ଅଂଶ ପ୍ରଭାବିତ, ଦାଗର ରଙ୍ଗ ଓ ଆକାର କିପରି, ଏବଂ ସମ୍ପ୍ରତି ପାଗ କିପରି ଥିଲା?",
         "needs_internet": "ଓଡ଼ିଆ ବୁଝିବା ପାଇଁ ଇଣ୍ଟରନେଟ୍ ଓ API କି ଆବଶ୍ୟକ। ବର୍ତ୍ତମାନ ଦୟାକରି ଇଂରାଜୀରେ ଲେଖନ୍ତୁ।",
         "followup_intro": "ମୁଁ ଏବେ ବି ପୂର୍ଣ୍ଣ ନିଶ୍ଚିତ ନୁହେଁ। ଏହା **{a}** କିମ୍ବା **{b}** ହୋଇପାରେ। ଏହାର ପାର୍ଥକ୍ୟ ଜାଣିବା ପାଇଁ:",
         "followup_outro": "ଦୟାକରି ଆପଣ ଯାହା ଦେଖୁଛନ୍ତି ତାହା ଏକ ବାକ୍ୟରେ ଲେଖନ୍ତୁ।",
@@ -98,330 +96,396 @@ UI = {
     },
 }
 
-# ---------- Text processing ----------
-STOP = set(
-    "a an the of on in at to and or is are was were it its my our has have had "
-    "with from by for that this there very some been after then i we you".split()
-)
-SYNONYMS = {  # words that mean the same thing for our purpose
+# ==========================================
+# 2. TEXT PROCESSING & SEARCH ENGINE
+# ==========================================
+STOP = set("a an the of on in at to and or is are was were it its my our has have had with from by for that this there very some been after then i we you".split())
+
+SYNONYMS = {
     "dot": "spot", "mark": "spot", "blotch": "spot", "speck": "spot", "worm": "caterpillar",
     "rotten": "rot", "burnt": "burn", "withered": "wilt", "droop": "wilt",
-    # Add these new synonyms to catch translations:
     "concentric": "target", "ring": "target", "circle": "target", 
-    "circular": "spot", "target-like": "target"
+    "circular": "spot", "target-like": "target", "egg-shaped": "oval", "egg": "oval", 
+    "seed": "oval", "sesame": "oval"
 }
 
 def tokenize(text):
-    """Lowercase, drop filler words, trim endings (spots -> spot, flies -> fly, wilting -> wilt)."""
     out = []
-    for w in re.findall(r"[a-z]+", text.lower()):
-        if w in STOP:
-            continue
-        if w == "leaves":
-            w = "leaf"
-        elif len(w) > 4 and (w.endswith("ies") or w.endswith("ied")):
-            w = w[:-3] + "y"
+    for w in re.findall(r"\b\w+\b", text.lower()):
+        if w in STOP: continue
+        if w == "leaves": w = "leaf"
+        elif len(w) > 4 and (w.endswith("ies") or w.endswith("ied")): w = w[:-3] + "y"
         else:
             for suffix in ("ing", "ed", "es", "s"):
                 if len(w) > 4 and w.endswith(suffix):
                     w = w[: -len(suffix)]
-                    if len(w) > 3 and w[-1] == w[-2] and w[-1] in "bdgmnprt":
-                        w = w[:-1]  # rotting -> rott -> rot
+                    if len(w) > 3 and w[-1] == w[-2] and w[-1] in "bdgmnprt": w = w[:-1]
                     break
         out.append(SYNONYMS.get(w, w))
     return out
-
 
 DOCS = (DATA["symptoms"] + " " + DATA["favourable_conditions"]).tolist()
 VECTORIZER = TfidfVectorizer(tokenizer=tokenize, token_pattern=None, lowercase=False, ngram_range=(1, 2))
 MATRIX = VECTORIZER.fit_transform(DOCS)
 
-
-# ---------- TOOLS the agent can use ----------
-def _is_odia(s):
-    return any("\u0b00" <= ch <= "\u0b7f" for ch in s)
-
+def _is_odia(s): return any("\u0b00" <= ch <= "\u0b7f" for ch in s)
 
 def detect_crop(text):
-    """TOOL 1: find a crop name in English, Hindi, Odia or a local word like 'paddy'."""
     tokens = [t for t in re.split(r"[\s,;:.!?()\"'।|/\-]+", text.lower()) if t]
-    # Check from the end to the beginning so the most recently mentioned crop wins
     for tok in reversed(tokens):
         for crop in CROPS:
             for alias in ALIASES.get(crop, [crop]):
-                if (tok.startswith(alias) if _is_odia(alias) else tok == alias):
-                    return crop
+                if (tok.startswith(alias) if _is_odia(alias) else tok == alias): return crop
+                if not _is_odia(alias) and len(alias) > 3 and alias in tok: return crop
     return None
 
-
 def search_diseases(symptoms, crop=None, top_k=3):
-    """TOOL 2: rank diseases for a symptom description. Returns [(score, record), ...]."""
     scores = cosine_similarity(VECTORIZER.transform([symptoms]), MATRIX)[0]
     results = []
     for i, score in enumerate(scores):
-        if crop and DATA.loc[i, "crop"].lower() != crop:
-            continue
+        if crop and DATA.loc[i, "crop"].lower() != crop: continue
         results.append((float(score), DATA.loc[i].to_dict()))
     results.sort(key=lambda r: r[0], reverse=True)
     return results[:top_k]
 
+# ==========================================
+# 3. GEMINI API (Text, Voice In, Image, Voice Out)
+# ==========================================
+_CACHE = {}
 
+def _get_working_models(client):
+    try:
+        available = [m.name.replace("models/", "") for m in client.models.list() if "flash" in m.name.lower()]
+        priority = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]
+        return sorted(available, key=lambda m: priority.index(m) if m in priority else 99)
+    except Exception:
+        return [GEMINI_MODEL]
 
-
-# Ordered fallback list — all are currently free-tier models.
-# See https://ai.google.dev/gemini-api/docs/pricing
-FALLBACK_MODELS = [
-    GEMINI_MODEL,             # your primary choice
-    "gemini-3.5-flash-lite",  # lighter, often less loaded
-    "gemini-3.1-flash-lite",  # older, very stable
-    "gemini-2.5-flash",       # last-resort legacy option
-]
-
-
-
-def _gemini(prompt):
-    """Call Gemini, auto-selecting a valid available model to avoid 404s."""
+def _gemini(prompt, image_file=None):
     key = os.getenv("GEMINI_API_KEY")
-    if not key:
-        return None
-
+    if not key: return None
     try:
         from google import genai
-    except ImportError:
-        print("google-genai not installed.")
-        return None
+        client = genai.Client(api_key=key)
+    except ImportError: return None
 
-    client = genai.Client(api_key=key)
+    contents = [prompt]
+    if image_file:
+        contents.append(image_file)
 
-    try:
-        # Dynamically fetch valid models for this specific API key
-        available_models = [
-            m.name.replace("models/", "") 
-            for m in client.models.list() 
-            if "flash" in m.name.lower()
-        ]
-        if not available_models:
-            print("No flash models available for this API key.")
-            return None
-    except Exception as e:
-        print(f"Could not list models: {e}")
-        return None
-
-    # Prioritize lighter, more stable models first to avoid 503 spikes
-    priority_order = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-2.5-flash-lite",
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-2.5-flash"
-    ]
-    
-    # Sort the API's available models by our priority list
-    sorted_models = sorted(
-        available_models,
-        key=lambda m: priority_order.index(m) if m in priority_order else 99
-    )
-
-    for model in sorted_models:
+    for model in _get_working_models(client):
         try:
-            print(f"Attempting {model}...")
-            response = client.models.generate_content(model=model, contents=prompt)
-            if response.text:
-                print(f"✓ Success with {model}")
-                return response.text.strip()
-        except Exception as err:
-            print(f"❌ {model} failed: {str(err)[:100]}...")
-            
-    print("All available models failed.")
+            response = client.models.generate_content(model=model, contents=contents)
+            if response.text: return response.text.strip()
+        except Exception: pass
     return None
 
+def _transcribe_audio(audio_path, lang):
+    key = os.getenv("GEMINI_API_KEY")
+    if not key: return None
+    try:
+        from google import genai
+        client = genai.Client(api_key=key)
+        audio_file = client.files.upload(file=audio_path)
+        
+        script_instruction = "in Odia script." if lang == "or" else ("in Hindi script." if lang == "hi" else "in English.")
+        prompt = f"Transcribe this audio exactly as spoken. Output {script_instruction} Do NOT translate. Do NOT include filler words. Output ONLY the sentence."
+        
+        for model in _get_working_models(client):
+            try:
+                response = client.models.generate_content(model=model, contents=[prompt, audio_file])
+                if response.text:
+                    try: client.files.delete(name=audio_file.name)
+                    except: pass
+                    return response.text.strip()
+            except Exception: pass
+        return None
+    except Exception: return None
 
-_CACHE = {}  # remembers translations so we do not spend free-tier quota twice
+def _analyze_image(image_path):
+    """Uses Gemini Vision to extract symptoms from a leaf photo."""
+    key = os.getenv("GEMINI_API_KEY")
+    if not key: return None
+    try:
+        from google import genai
+        client = genai.Client(api_key=key)
+        image_file = client.files.upload(file=image_path)
+        
+                # Ask the AI to identify the crop if possible
+        prompt = "You are a plant pathologist. Look at this image of a crop plant. Describe the visual symptoms exactly as you see them in English. If you can confidently identify the crop (like tomato, potato, rice), start your response with 'Crop: [Crop Name]'. Then describe the symptoms. Do NOT diagnose."
+        
+        for model in _get_working_models(client):
+            try:
+                response = client.models.generate_content(model=model, contents=[prompt, image_file])
+                if response.text:
+                    try: client.files.delete(name=image_file.name)
+                    except: pass
+                    return response.text.strip()
+            except Exception: pass
+        return None
+    except Exception as e:
+        print(f"Image analysis failed: {e}")
+        return None
 
+def _generate_audio(text, lang):
+    """Uses local Facebook MMS TTS for Odia, with gTTS fallback."""
+    import tempfile
+    import os
+    import scipy.io.wavfile
+    import torch
+
+    # Clean markdown and limit length
+    clean_text = text.replace("*", "").replace("#", "").replace(">", "").replace("`", "")
+    clean_text = clean_text[:500]
+
+    # --- 1. Try local Facebook MMS TTS (Most reliable for Odia) ---
+    try:
+        from transformers import VitsModel, AutoTokenizer
+        
+        # Select the correct model checkpoint
+        if lang == "or":
+            model_name = "facebook/mms-tts-ory"
+        elif lang == "hi":
+            model_name = "facebook/mms-tts-hin"
+        else:
+            model_name = "facebook/mms-tts-eng"
+
+        # Load model and tokenizer (will download once, then cache locally)
+        model = VitsModel.from_pretrained(model_name)
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+        inputs = tokenizer(clean_text, return_tensors="pt")
+        with torch.no_grad():
+            output = model(**inputs).waveform
+
+        # Save the waveform to a WAV file
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+        temp_path = os.path.abspath(temp_file.name)
+        temp_file.close()
+        
+        scipy.io.wavfile.write(temp_path, rate=model.config.sampling_rate, data=output.numpy().flatten())
+        
+        print(f"✓ Local MMS-TTS audio generated successfully at: {temp_path}")
+        return temp_path
+    except Exception as e:
+        print(f"❌ Local MMS-TTS failed: {e}")
+
+    # --- 2. Fallback to gTTS (if local model fails) ---
+    try:
+        from gtts import gTTS
+        tts_lang = "or" if lang == "or" else ("hi" if lang == "hi" else "en")
+        tts = gTTS(text=clean_text, lang=tts_lang, slow=False)
+        
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+        temp_path = os.path.abspath(temp_file.name)
+        temp_file.close()
+        
+        tts.save(temp_path)
+        print(f"✓ gTTS fallback audio generated at: {temp_path}")
+        return temp_path
+    except Exception as e:
+        print(f"❌ gTTS fallback also failed: {e}")
+        
+    return None
 
 def translate(text, lang, to_english):
-    """TOOL 3: translate between English and Hindi/Odia with Gemini."""
     key = (text, lang, to_english)
-    if key in _CACHE:
-        return _CACHE[key]
+    if key in _CACHE: return _CACHE[key]
+    
     if to_english:
-        prompt = (
-            f"Translate this message from a farmer describing a sick crop from {LANG_NAME[lang]} into simple English. "
-            "Keep every symptom, colour, plant part, insect and weather detail. Output only the translation.\n\n"
-            f"Message: {text}"
-        )
+        prompt = f"Translate this message from a farmer describing a sick crop from {LANG_NAME[lang]} into simple English. Output only the translation.\n\nMessage: {text}"
     else:
-        prompt = (
-            f"Translate into simple, natural {LANG_NAME[lang]} for a farmer. Keep markdown bullets and **bold** unchanged. "
-            "Output only the translation.\n\n" + text
-        )
+        prompt = f"Translate into simple {LANG_NAME[lang]} for a farmer. You MUST use the native script. Do NOT use English letters. Keep markdown. Output only the translation.\n\n{text}"
+    
     out = _gemini(prompt)
-    if out:
-        _CACHE[key] = out
+    if out: _CACHE[key] = out
     return out
 
-
-# ---------- Answer writers ----------
+# ==========================================
+# 4. ANSWER WRITERS
+# ==========================================
 def template_answer(matches, lang="en"):
-    """Offline answer: no AI model needed, so the demo never fails."""
     _, top = matches[0]
-    text = (
-        f"### Most likely: {top['disease']} ({top['crop']})\n"
-        f"**Cause:** {top['cause_type']}\n\n"
-        f"**Why it fits:** {top['symptoms']}.\n\n"
-        f"**What to do now (organic / cultural first):** {top['organic_cultural_remedy']}.\n\n"
-        f"**If it gets worse:** {top['chemical_remedy']}.\n\n"
-        f"**Prevention:** {top['prevention']}."
-    )
-    others = [m["disease"] for _, m in matches[1:]]
-    if others:
-        text += f"\n\n*Also possible:* {', '.join(others)}."
-    text += f"\n\n*{UI['en']['safety']}*"
+    text = (f"### Most likely: {top['disease']} ({top['crop']})\n"
+            f"**What to do now:** {top['organic_cultural_remedy']}.\n\n"
+            f"**Prevention:** {top['prevention']}.")
     if lang != "en":
-        text += f"\n\n*{UI[lang]['safety']}*\n\n{UI[lang]['offline_note']}"
+        text += f"\n\n*{UI[lang]['safety']}*"
     return text
 
-
 def gemini_answer(description, crop, matches, lang="en"):
-    """Ask Gemini to write the advice, grounded ONLY in our matched records."""
     records = "\n\n".join(
-        f"Record {n}: {m['disease']} - {m['cause_type']} (crop: {m['crop']})\n"
-        f"Signs: {m['symptoms']}\nFavoured by: {m['favourable_conditions']}\n"
-        f"Organic/cultural remedy: {m['organic_cultural_remedy']}\n"
-        f"Chemical remedy: {m['chemical_remedy']}\nPrevention: {m['prevention']}"
+        f"Record {n}: {m['disease']} (crop: {m['crop']})\nSigns: {m['symptoms']}\nOrganic: {m['organic_cultural_remedy']}\nChemical: {m['chemical_remedy']}\nPrevention: {m['prevention']}"
         for n, (_, m) in enumerate(matches, 1)
     )
-    prompt = f"""You are a careful crop-health assistant for farmers and students.
-Use ONLY the knowledge-base records below. If they do not fit the description, say so honestly.
-Never invent chemical names or doses. Use simple words.
-Write the whole answer in {LANG_NAME[lang]}. Keep disease names in English in brackets after the local name.
+    prompt = f"""You are a careful crop-health assistant. Use ONLY the records below.
+Never invent chemical names or doses. Write the whole answer in {LANG_NAME[lang]}.
+Keep disease names in English in brackets. Answer in under 150 words.
+Parts: 1. Most likely cause, 2. Other possibilities, 3. Organic steps first, 4. Prevention.
+End with a sentence to confirm with the local agriculture officer.
 
 Crop: {crop}
-Farmer's description: {description}
+Description: {description}
 
-{records}
-
-Write a short answer (under 180 words) with these parts:
-1. Most likely cause, and why it matches what the farmer described
-2. Other possibilities (one line)
-3. What to do now: organic/cultural steps first, chemicals only as a last resort, no doses
-4. How to prevent it next season
-End with a sentence asking the farmer to confirm with the local agriculture extension officer before spraying."""
+{records}"""
     return _gemini(prompt)
 
-
-# ---------- The agent ----------
+# ==========================================
+# 5. THE CORE AGENT
+# ==========================================
 def agent(messages, lang="en"):
-    """messages = everything the farmer has typed so far. Returns (reply, trace)."""
     lang = lang if lang in UI else "en"
     ui = UI[lang]
     trace = []
 
-    # Step 0: understand Hindi/Odia by translating to English
+    if lang == "en" and messages:
+        latest_msg = messages[-1]
+        if any("\u0b00" <= c <= "\u0b7f" for c in latest_msg): lang = "or"; ui = UI[lang]
+        elif any("\u0900" <= c <= "\u097f" for c in latest_msg): lang = "hi"; ui = UI[lang]
+
     if lang != "en":
         translated = [translate(m, lang, to_english=True) for m in messages]
         translated_ok = all(t is not None for t in translated)
         english = [t or m for t, m in zip(translated, messages)]
-        trace.append(
-            f"Step 0 - {LANG_NAME[lang]} understood as: \"{english[-1]}\"" if translated_ok
-            else "Step 0 - translation unavailable (no API key or internet), using the text as typed"
-        )
+        trace.append(f"Step 0 - {LANG_NAME[lang]} understood." if translated_ok else "Step 0 - offline.")
     else:
         english, translated_ok = messages, True
     text_en = " ".join(english)
 
-    crop = detect_crop(" ".join(english))
+    crop = detect_crop(text_en)
     trace.append(f"Step 1 - crop detected: {crop or 'none'}")
     if not crop:
-        names = ", ".join(
-            c if lang == "en" else f"{CROP_LOCAL.get(c, (c, c))[0 if lang == 'hi' else 1]} ({c})" for c in CROPS
-        )
+        names = ", ".join(c if lang == "en" else f"{CROP_LOCAL.get(c, (c, c))[0 if lang == 'hi' else 1]} ({c})" for c in CROPS)
         return ui["ask_crop"].format(crops=names), trace
 
-    matches = search_diseases(text_en, crop)
-    trace.append("Step 2 - searched my dataset: " + ", ".join(f"{m['disease']} ({s:.2f})" for s, m in matches))
+    search_query = english[-1] if len(english) > 1 else text_en
+    matches = search_diseases(search_query, crop)
+    trace.append("Step 2 - searched dataset: " + ", ".join(f"{m['disease']} ({s:.2f})" for s, m in matches))
 
     best = matches[0][0]
     if best < MIN_SCORE:
-        trace.append("Step 3 - no good match, asking for more detail")
+        trace.append("Step 3 - no match.")
         return (ui["needs_internet"] if (lang != "en" and not translated_ok) else ui["no_match"]), trace
 
     followups_so_far = len(messages) - 1
     ambiguous = len(matches) > 1 and matches[1][0] > AMBIGUITY * best
     unsure = ambiguous or best < CONFIDENT
+    
     if unsure and len(matches) > 1 and followups_so_far < MAX_FOLLOWUPS:
         a, b = matches[0][1], matches[1][1]
-        trace.append(f"Step 3 - not sure yet ({a['disease']} vs {b['disease']}), asking a follow-up")
+        trace.append(f"Step 3 - asking follow-up ({a['disease']} vs {b['disease']})")
         bullets = f"- {a['check_question']}\n- {b['check_question']}"
-        if lang != "en":
-            bullets = translate(bullets, lang, to_english=False) or bullets
+        if lang != "en": bullets = translate(bullets, lang, to_english=False) or bullets
         return f"{ui['followup_intro'].format(a=a['disease'], b=b['disease'])}\n\n{bullets}\n\n{ui['followup_outro']}", trace
 
-    trace.append("Step 3 - confident enough, writing the answer")
+    trace.append("Step 3 - confident, writing answer.")
     answer = gemini_answer(text_en, crop, matches, lang)
-    trace.append(
-        f"Step 4 - answer written by Gemini in {LANG_NAME[lang]} using only my dataset" if answer
-        else "Step 4 - offline template answer"
-    )
+    trace.append("Step 4 - answer written by Gemini." if answer else "Step 4 - offline template.")
     return answer or template_answer(matches, lang), trace
 
-
-# ---------- Chat interface ----------
-def _text(content):
-    if isinstance(content, str):
-        return content
-    if isinstance(content, dict):
-        return content.get("text", "")
-    if isinstance(content, (list, tuple)):
-        return " ".join(_text(c) for c in content)
-    return ""
-
-
-def user_messages(history):
-    """Works with both old and new Gradio history formats."""
-    msgs = []
-    for turn in history:
-        if isinstance(turn, dict):
-            if turn.get("role") == "user":
-                msgs.append(_text(turn.get("content")))
-        elif isinstance(turn, (list, tuple)) and turn:
-            msgs.append(_text(turn[0]))
-    return msgs
-
-
+# ==========================================
+# 6. GRADIO UI
+# ==========================================
 def build_ui():
     import gradio as gr
 
-    def respond(message, history, language):
+    def process_input(message, history, language, text_history):
         lang = LANGS.get(language, "en")
-        reply, trace = agent(user_messages(history) + [message], lang)
+        if text_history is None: text_history = []
+        if history is None: history = []
+
+        # 1. Handle Inputs (Text, Audio, Image)
+        user_text = ""
+        files = []
+        if isinstance(message, dict):
+            user_text = message.get("text", "")
+            files = message.get("files", [])
+        else:
+            user_text = message
+
+        audio_path = None
+        image_path = None
+        for f in files:
+            if f.endswith(('.wav', '.mp3', '.webm', '.ogg')): audio_path = f
+            elif f.endswith(('.jpg', '.jpeg', '.png', '.webp')): image_path = f
+
+        if audio_path:
+            user_text = _transcribe_audio(audio_path, lang) or "Could not understand audio."
+        elif image_path:
+            # 👈 Get the image analysis
+            image_analysis = _analyze_image(image_path) or "Could not analyze image."
+            # 👈 Combine whatever the user typed with the image analysis
+            if user_text.strip():
+                user_text = f"{user_text}. Symptoms from image: {image_analysis}"
+            else:
+                user_text = image_analysis
+            
+        if not user_text.strip():
+            return history, "", None, text_history
+
+        text_history.append(user_text)
+
+        # 2. Call Agent
+        reply, trace = agent(text_history, lang)
         steps = "\n".join(f"> {t}  " for t in trace)
-        return f"{reply}\n\n---\n> **{UI[lang]['how']}**  \n{steps}"
+        formatted_reply = f"{reply}\n\n---\n> **{UI[lang]['how']}**  \n{steps}"
+
+        # 3. Update Chatbot History (Dictionary Format for new Gradio)
+        display_user_msg = user_text
+        if image_path:
+            display_user_msg = f"📸 [Image Uploaded] Analysis: {user_text}"
+            
+        history.append({"role": "user", "content": display_user_msg})
+        history.append({"role": "assistant", "content": formatted_reply})
+
+        # 4. Generate Voice Output
+        audio_output = _generate_audio(reply, lang)
+
+        return history, "", audio_output, text_history
 
     with gr.Blocks(title="Crop Disease Helper") as demo:
-        gr.Markdown(
-            "# 🌾 Crop Disease Helper\n"
-            f"Pick your language, tell me the crop and describe what you see. I know {len(DATA)} problems in {len(CROPS)} crops: "
-            + ", ".join(CROPS)
-            + ".\n\nClick the clear / new chat button before starting a different plant. "
-            "This is a student project: always confirm with a local agriculture expert."
+        gr.Markdown("# 🌾 Crop Disease Helper")
+        gr.Markdown(f"I know {len(DATA)} problems in {len(CROPS)} crops. Click the mic 🎤 to speak, or upload a photo 📸 of the leaf.")
+        
+        with gr.Row():
+            language = gr.Dropdown(choices=list(LANGS), value="English", label="Language / भाषा / ଭାଷା")
+        
+        # 👈 Chatbot component (Automatically uses messages format in Gradio 5)
+        chatbot = gr.Chatbot(height=500)
+        
+        with gr.Row():
+            chat_input = gr.MultimodalTextbox(
+                interactive=True,
+                file_count="multiple",
+                placeholder="Type a message, record audio, or upload a photo...",
+                show_label=False,
+                sources=["upload", "microphone"],
+                file_types=["audio", "image"]
+            )
+            
+        with gr.Row():
+            audio_player = gr.Audio(label="Voice Response (Listen to the advice)", autoplay=True, visible=True)
+            clear_btn = gr.Button("Clear Chat 🗑️")
+
+        text_history = gr.State([])
+
+        # Event listeners
+        chat_input.submit(
+            process_input,
+            inputs=[chat_input, chatbot, language, text_history],
+            outputs=[chatbot, chat_input, audio_player, text_history]
         )
-        language = gr.Dropdown(choices=list(LANGS), value="English", label="Language / भाषा / ଭାଷା")
-        gr.ChatInterface(
-            respond,
-            additional_inputs=[language],
-            examples=[
-                ["My tomato leaves have brown spots with rings like a target on the old leaves", "English"],
-                ["Paddy leaves have diamond shaped spots with grey centre", "English"],
-                ["मेरे टमाटर के पुराने पत्तों पर भूरे धब्बे हैं जिन पर गोल छल्ले जैसे निशान हैं", "हिन्दी (Hindi)"],
-                ["ମୋ ଧାନ ପତ୍ରରେ ଧୂସର ମଝି ଥିବା ବାଦାମୀ ଦାଗ ଦେଖାଯାଉଛି", "ଓଡ଼ିଆ (Odia)"],
-            ],
-            cache_examples=False,
+        
+        def clear_all():
+            return [], "", None, []
+
+        clear_btn.click(
+            clear_all,
+            inputs=[],
+            outputs=[chatbot, chat_input, audio_player, text_history]
         )
+
     return demo
 
-
 if __name__ == "__main__":
-    # 0.0.0.0 and PORT make it work on Render, Hugging Face and your laptop
     build_ui().launch(server_name="0.0.0.0", server_port=int(os.getenv("PORT", 7860)))
