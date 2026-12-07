@@ -228,21 +228,20 @@ def _analyze_image(image_path):
         return None
 
 def _generate_audio(text, lang):
-    """Uses local Facebook MMS TTS for Odia, with gTTS fallback."""
+    """Hybrid TTS: Uses local PyTorch for Odia, falls back to cloud for Render."""
     import tempfile
     import os
-    import scipy.io.wavfile
-    import torch
+    import re
 
-    # Clean markdown and limit length
     clean_text = text.replace("*", "").replace("#", "").replace(">", "").replace("`", "")
     clean_text = clean_text[:500]
 
-    # --- 1. Try local Facebook MMS TTS (Most reliable for Odia) ---
+    # 1. Try Local PyTorch Model (Works perfectly on your laptop)
     try:
+        import torch
+        import scipy.io.wavfile
         from transformers import VitsModel, AutoTokenizer
-        
-        # Select the correct model checkpoint
+
         if lang == "or":
             model_name = "facebook/mms-tts-ory"
         elif lang == "hi":
@@ -250,7 +249,6 @@ def _generate_audio(text, lang):
         else:
             model_name = "facebook/mms-tts-eng"
 
-        # Load model and tokenizer (will download once, then cache locally)
         model = VitsModel.from_pretrained(model_name)
         tokenizer = AutoTokenizer.from_pretrained(model_name)
 
@@ -258,34 +256,62 @@ def _generate_audio(text, lang):
         with torch.no_grad():
             output = model(**inputs).waveform
 
-        # Save the waveform to a WAV file
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
         temp_path = os.path.abspath(temp_file.name)
         temp_file.close()
         
         scipy.io.wavfile.write(temp_path, rate=model.config.sampling_rate, data=output.numpy().flatten())
-        
-        print(f"✓ Local MMS-TTS audio generated successfully at: {temp_path}")
+        print(f"✓ Local PyTorch MMS-TTS audio generated at: {temp_path}")
+        return temp_path
+    except ImportError:
+        print("ℹ️ PyTorch not found (Render). Falling back to cloud TTS...")
+    except Exception as e:
+        print(f"❌ Local PyTorch TTS failed: {e}")
+
+    # 2. Fallback to Edge-TTS (Works on Render, sometimes blocked locally)
+    try:
+        import edge_tts
+        import asyncio
+        import concurrent.futures
+
+        voice = "or-IN-SubhasiniNeural" if lang == "or" else ("hi-IN-SwaraNeural" if lang == "hi" else "en-IN-NeerjaNeural")
+
+        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+        temp_path = os.path.abspath(temp_file.name)
+        temp_file.close()
+
+        async def _async_generate():
+            communicate = edge_tts.Communicate(clean_text, voice)
+            await communicate.save(temp_path)
+
+        try:
+            loop = asyncio.get_running_loop()
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                pool.submit(asyncio.run, _async_generate()).result()
+        except RuntimeError:
+            asyncio.run(_async_generate())
+
+        print(f"✓ Edge-TTS audio generated at: {temp_path}")
         return temp_path
     except Exception as e:
-        print(f"❌ Local MMS-TTS failed: {e}")
+        print(f"❌ Edge-TTS failed: {e}")
 
-    # --- 2. Fallback to gTTS (if local model fails) ---
+    # 3. Fallback to gTTS
     try:
         from gtts import gTTS
         tts_lang = "or" if lang == "or" else ("hi" if lang == "hi" else "en")
-        tts = gTTS(text=clean_text, lang=tts_lang, slow=False)
+        tts = gTTS(text=clean_text, lang=tts_lang, slow=False, tld="co.in")
         
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
         temp_path = os.path.abspath(temp_file.name)
         temp_file.close()
         
         tts.save(temp_path)
-        print(f"✓ gTTS fallback audio generated at: {temp_path}")
+        print(f"✓ gTTS audio generated at: {temp_path}")
         return temp_path
     except Exception as e:
-        print(f"❌ gTTS fallback also failed: {e}")
-        
+        print(f"❌ gTTS failed: {e}")
+
     return None
 
 def translate(text, lang, to_english):
